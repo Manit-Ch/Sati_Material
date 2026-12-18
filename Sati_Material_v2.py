@@ -164,7 +164,7 @@ REGIONS = {
     ]
 }
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 GITHUB_REPO = "Manit-Ch/Sati_Material"
 WIDGET_W = 215
 WIDGET_H = 260
@@ -173,7 +173,7 @@ WIDGET_H = 260
 def get_user_data_dir():
     """คืนค่าโฟลเดอร์เก็บข้อมูลผู้ใช้ (AppData เมื่อเป็น .exe เพื่อไม่ให้หายตอนอัปเดต)"""
     if getattr(sys, "frozen", False):
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
         path = os.path.join(base, "Sati_Material")
         os.makedirs(path, exist_ok=True)
         return path
@@ -215,6 +215,8 @@ class SmartDashboardWidget:
         self.pos_file = os.path.join(user_data_dir, "smart_widget_pos.json")
         self.data_file = os.path.join(user_data_dir, "last_data.json")
         self._updating_app = False
+        self._lock_mutex = None
+        self._closing = False
         
         # จัดการข้อมูลและการตั้งค่า
         self.config = self.load_json_file(self.pos_file, {})
@@ -239,6 +241,7 @@ class SmartDashboardWidget:
         self.drivers_lock = threading.Lock()
         self.active_download_threads = set()
         self.switching_province = False
+        self.switching_province_pending_keys = set()
         
         self.tray_icon = None
         self.update_popup = None
@@ -366,17 +369,16 @@ class SmartDashboardWidget:
 
     # --- ฟังก์ชันช่วยเหลือเกี่ยวกับไฟล์และการเชื่อมต่อ ---
     def check_internet(self):
-        try:
-            socket.create_connection(("8.8.8.8", 53), timeout=3)
-            return True
-        except OSError:
-            pass
+        for host, port in (("8.8.8.8", 53), ("1.1.1.1", 443), ("www.google.com", 443)):
+            try:
+                with socket.create_connection((host, port), timeout=1.5):
+                    return True
+            except OSError:
+                continue
         return False
 
     def get_data_dir(self):
-        data_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Sati_Material")
-        os.makedirs(data_dir, exist_ok=True)
-        return data_dir
+        return get_user_data_dir()
 
     def load_json_file(self, filename, default_val):
         candidate_paths = [
@@ -462,6 +464,12 @@ class SmartDashboardWidget:
                 pass
 
         if driver:
+            if getattr(self, "_closing", False):
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                return None
             with self.drivers_lock:
                 self.active_drivers.add(driver)
         return driver
@@ -494,45 +502,57 @@ class SmartDashboardWidget:
         gen = self.fetch_generation
         prov = self.current_province.strip()
 
-        if not self.check_internet():
-            msg = "🌐 รอเน็ต..."
-            color = "#F39C12"
-            self._update_oil_display(msg, color)
-            self.canvas.itemconfig(self.oil_date_id, text="ไม่มีการเชื่อมต่อ", fill="#BDC3C7")
-            self.canvas.itemconfig(self.tpso_central_id, text=f"📍 กลาง: {msg}", fill=color)
-            self.update_prov_ui_text(msg, color)
-            self.canvas.itemconfig(self.drr_srb_id, text=f"📍 ล่าสุด: {msg}", fill=color)
-            self.canvas.itemconfig(self.drr_asphalt_id, text=f"📍 ล่าสุด: {msg}", fill=color)
-            self.canvas.itemconfig(self.tpso_k_id, text=f"📍 ล่าสุด: {msg}", fill=color)
-            
-            self.refresh_timer_id = self.root.after(60000, self.refresh_all_data)
-            return
-
-        with self.data_lock:
-            self.current_data = {}
-            self.current_asphalt_meta = None
-            self.pending_downloads = {}
-        
         self._update_oil_display("⏳ โหลด...", "#E67E22")
-        self.canvas.itemconfig(self.oil_date_id, text="กำลังเตรียมข้อมูล...", fill="#BDC3C7")
+        self.canvas.itemconfig(self.oil_date_id, text="กำลังตรวจสอบเชื่อมต่อ...", fill="#BDC3C7")
         self.canvas.itemconfig(self.tpso_central_id, text="📍 กลาง: ⏳ โหลด... 🔗", fill="#E67E22")
         self.update_prov_ui_text("⏳ โหลด... 🔗", "#E67E22")
         self.canvas.itemconfig(self.drr_srb_id, text="📍 ล่าสุด: ⏳ โหลด... 🔗", fill="#E67E22")
         self.canvas.itemconfig(self.drr_asphalt_id, text="📍 ล่าสุด: ⏳ โหลด... 🔗", fill="#E67E22")
         self.canvas.itemconfig(self.tpso_k_id, text="📍 ล่าสุด: ⏳ โหลด... 🔗", fill="#E67E22")
 
-        # รวม 5 งานย่อย: oil, cmi, k, drr_gdrive, asphalt
-        with self.tasks_lock:
-            self.pending_tasks = 5
+        def _start_if_online():
+            online = self.check_internet()
+            if self.is_stale_gen(gen):
+                return
+            if not online:
+                def _show_offline():
+                    if self.is_stale_gen(gen):
+                        return
+                    msg = "🌐 รอเน็ต..."
+                    color = "#F39C12"
+                    self._update_oil_display(msg, color)
+                    self.canvas.itemconfig(self.oil_date_id, text="ไม่มีการเชื่อมต่อ", fill="#BDC3C7")
+                    self.canvas.itemconfig(self.tpso_central_id, text=f"📍 กลาง: {msg}", fill=color)
+                    self.update_prov_ui_text(msg, color)
+                    self.canvas.itemconfig(self.drr_srb_id, text=f"📍 ล่าสุด: {msg}", fill=color)
+                    self.canvas.itemconfig(self.drr_asphalt_id, text=f"📍 ล่าสุด: {msg}", fill=color)
+                    self.canvas.itemconfig(self.tpso_k_id, text=f"📍 ล่าสุด: {msg}", fill=color)
+                    self.refresh_timer_id = self.root.after(60000, self.refresh_all_data)
+                self.root.after(0, _show_offline)
+                return
 
-        threading.Thread(target=self.fetch_ptt_oil_data, args=(gen, prov), daemon=True).start()
-        threading.Thread(target=self.fetch_tpso_cmi_data, args=(gen, prov), daemon=True).start()
-        threading.Thread(target=self.fetch_drr_srb_gdrive, args=(gen, prov), daemon=True).start()
-        threading.Thread(target=self.fetch_drr_asphalt_data, args=(gen,), daemon=True).start()
-        threading.Thread(target=self.fetch_tpso_k_data, args=(gen,), daemon=True).start()
+            with self.data_lock:
+                self.current_data = {}
+                self.current_asphalt_meta = None
+                self.pending_downloads = {}
 
-        # Timeout สำรอง 60 วินาที ป้องกันกรณีเกิดค้าง
-        self.timeout_timer_id = self.root.after(60000, lambda g=gen: self.check_for_updates(g))
+            with self.tasks_lock:
+                self.pending_tasks = 5
+
+            def _arm_ui_and_timeout():
+                if self.is_stale_gen(gen):
+                    return
+                self.canvas.itemconfig(self.oil_date_id, text="กำลังเตรียมข้อมูล...", fill="#BDC3C7")
+                self.timeout_timer_id = self.root.after(90000, lambda g=gen: self.check_for_updates(g))
+            self.root.after(0, _arm_ui_and_timeout)
+
+            threading.Thread(target=self.fetch_ptt_oil_data, args=(gen, prov), daemon=True).start()
+            threading.Thread(target=self.fetch_tpso_cmi_data, args=(gen, prov), daemon=True).start()
+            threading.Thread(target=self.fetch_drr_srb_gdrive, args=(gen, prov), daemon=True).start()
+            threading.Thread(target=self.fetch_drr_asphalt_data, args=(gen,), daemon=True).start()
+            threading.Thread(target=self.fetch_tpso_k_data, args=(gen,), daemon=True).start()
+
+        threading.Thread(target=_start_if_online, daemon=True).start()
 
     def check_for_updates(self, gen=None):
         with self.tasks_lock:
@@ -568,13 +588,18 @@ class SmartDashboardWidget:
             return
 
         province_only_keys = {"oil", "cmi_prov", "drr_srb"}
-        is_switching = self.switching_province
-        if is_switching:
+        if self.switching_province:
             self.switching_province = False
+            self.switching_province_pending_keys.update(province_only_keys)
+
+        suppressed_keys = set()
+        if self.switching_province_pending_keys:
             with self.data_lock:
-                for k in province_only_keys:
+                for k in list(self.switching_province_pending_keys):
                     if k in current_snapshot:
                         self.last_data[k] = current_snapshot[k]
+                        self.switching_province_pending_keys.discard(k)
+                        suppressed_keys.add(k)
                 self.save_json_file(self.data_file, self.last_data)
 
         changes = []
@@ -591,7 +616,7 @@ class SmartDashboardWidget:
         }
 
         for key, new_val in current_snapshot.items():
-            if is_switching and key in province_only_keys:
+            if key in suppressed_keys:
                 continue
             old_val = self.last_data.get(key, "")
             if not old_val and key == "cmi_prov":
@@ -746,11 +771,18 @@ class SmartDashboardWidget:
             body = resp.read().decode('utf-8', errors='ignore')
 
         trs = re.findall(r'<tr[^>]*>(.*?)</tr>', body, re.S)
+        diesel_col = 1
         rows = []
         for tr in trs:
             cells = [re.sub(r'<[^>]+>', '', c).strip() for c in re.findall(r'<t[hd][^>]*>(.*?)</t[hd]>', tr, re.S)]
-            if len(cells) >= 2 and re.match(r'^\d+\.\d{2}$', cells[1]):
-                rows.append((cells[0], float(cells[1])))
+            if any("ดีเซล" in c for c in cells):
+                for idx, c in enumerate(cells):
+                    if "ดีเซล" in c:
+                        diesel_col = idx
+                        break
+                continue
+            if len(cells) > diesel_col and re.match(r'^\d+\.\d{2}$', cells[diesel_col]):
+                rows.append((cells[0], float(cells[diesel_col])))
         if not rows:
             raise ValueError(f"ไม่พบข้อมูลราคาดีเซลรายจังหวัดจาก Yotathai ({target_prov})")
 
@@ -1250,6 +1282,8 @@ class SmartDashboardWidget:
                         raise ValueError("Master data invalid")
                     latest_m = int(m.group(1))
                     latest_y = int(m.group(2))
+                if not (1 <= latest_m <= 12):
+                    raise ValueError(f"Invalid month from TPSO MasterData: {latest_m}")
 
                 if self.is_stale_gen(gen):
                     return
@@ -1285,23 +1319,17 @@ class SmartDashboardWidget:
                         chk_m = 12
                         chk_y -= 1
 
-                if found_m and found_y:
+                if found_m and found_y and 1 <= found_m <= 12:
                     prov_str = f"{months[found_m]} {found_y}"
+                    if self.is_stale_gen(gen):
+                        return
+                    with self.data_lock:
+                        self.current_data["cmi_prov"] = prov_str
+                    display_val = f"{prov_str} 🔗"
+                    self.root.after(0, lambda g=gen, v=display_val, p=prov: None if self.is_stale_gen(g) else self.update_prov_ui_text(v, "#2ECC71", p))
                 else:
-                    prev_m = latest_m - 1
-                    prev_y = latest_y
-                    if prev_m < 1:
-                        prev_m = 12
-                        prev_y -= 1
-                    prov_str = f"{months[prev_m]} {prev_y}"
-                
-                if self.is_stale_gen(gen):
-                    return
-                with self.data_lock:
-                    self.current_data["cmi_prov"] = prov_str
-                    
-                display_val = f"{prov_str} 🔗"
-                self.root.after(0, lambda g=gen, v=display_val, p=prov: None if self.is_stale_gen(g) else self.update_prov_ui_text(v, "#2ECC71", p))
+                    if not self.is_stale_gen(gen):
+                        self.root.after(0, lambda g=gen, p=prov: None if self.is_stale_gen(g) else self.update_prov_ui_text("❌ ล้มเหลว 🔗", "#E74C3C", p))
         except Exception:
             if not self.is_stale_gen(gen):
                 self.root.after(0, lambda g=gen: None if self.is_stale_gen(g) else self.canvas.itemconfig(self.tpso_central_id, text="📍 กลาง: ❌ ล้มเหลว 🔗", fill="#E74C3C"))
@@ -1431,10 +1459,11 @@ class SmartDashboardWidget:
             return base
         return fallback_name
 
-    def _update_popup_download_status(self, text, color="#BDC3C7"):
+    def _update_popup_download_status(self, text, color="#BDC3C7", target_label=None):
         try:
-            if self.update_popup and self.update_popup.winfo_exists() and self.download_status_label and self.download_status_label.winfo_exists():
-                self.download_status_label.config(text=text, fg=color)
+            lbl = target_label if target_label is not None else self.download_status_label
+            if self.update_popup and self.update_popup.winfo_exists() and lbl and lbl.winfo_exists() and lbl is self.download_status_label:
+                lbl.config(text=text, fg=color)
                 self.update_popup.update_idletasks()
                 screen_h = self.root.winfo_screenheight()
                 self.popup_h = min(max(150, self.update_popup.winfo_reqheight() + 10), max(200, screen_h - 80))
@@ -1553,7 +1582,8 @@ class SmartDashboardWidget:
         if lines:
             status_text = "\n".join(lines)
             color = "#E74C3C" if failed_items and not saved_items else "#2ECC71"
-            self.root.after(0, lambda t=status_text, c=color: self._update_popup_download_status(t, c))
+            target_lbl = commit_state.get("status_label") if commit_state else None
+            self.root.after(0, lambda t=status_text, c=color, l=target_lbl: self._update_popup_download_status(t, c, target_label=l))
 
     THAI_FULL_MONTHS = (
         'มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
@@ -1692,7 +1722,7 @@ class SmartDashboardWidget:
                 # ค้นหาไฟล์ PDF ตรงของจังหวัดนั้น เริ่มจากโฟลเดอร์เดือนล่าสุด ถอยไปหาเดือนก่อนหน้าถ้ายังไม่ออก
                 prov_aliases = [target_p]
                 if target_p == "สิงห์บุรี":
-                    prov_aliases.extend(["สห.", "สห"])
+                    prov_aliases.append("สห.")
 
                 display_text = None
                 folder_target_url = None
@@ -1716,7 +1746,10 @@ class SmartDashboardWidget:
                         pdf_matches = re.findall(pdf_pattern, sub_html)
                         
                         for pdf_name, file_id in pdf_matches:
-                            if any(alias in pdf_name for alias in prov_aliases):
+                            matched = any(alias in pdf_name for alias in prov_aliases)
+                            if not matched and target_p == "สิงห์บุรี":
+                                matched = bool(re.search(r'(?:^|[^ก-๙])สห(?:\.|[^ก-๙]|$)', pdf_name))
+                            if matched:
                                 found_file_id = file_id
                                 found_pdf_name = pdf_name
                                 found_y = y
@@ -1776,7 +1809,10 @@ class SmartDashboardWidget:
                     if self.is_stale_gen(gen):
                         return
                     months = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
-                    date_str = f"{months[int(m.group(1))]} {m.group(2)}"
+                    k_m = int(m.group(1))
+                    if not (1 <= k_m <= 12):
+                        raise ValueError(f"Invalid month from TPSO K: {k_m}")
+                    date_str = f"{months[k_m]} {m.group(2)}"
                     with self.data_lock:
                         self.current_data["k"] = date_str
                     self.root.after(0, lambda g=gen, d=date_str: None if self.is_stale_gen(g) else self.canvas.itemconfig(self.tpso_k_id, text=f"📍 ล่าสุด: {d} 🔗", fill="#2ECC71"))
@@ -1952,8 +1988,11 @@ class SmartDashboardWidget:
             elements = driver.find_elements(By.XPATH, "//a[contains(., 'แอสฟัล') and @href]")
             found_items = []
             for el in elements:
-                t = el.text.strip()
-                href = el.get_attribute("href")
+                try:
+                    t = el.text.strip()
+                    href = el.get_attribute("href")
+                except Exception:
+                    continue
                 if href:
                     year_val, month_num = self._extract_thai_month_year(t, allow_short=False)
                     if year_val > 0 and month_num > 0:
@@ -2366,6 +2405,8 @@ class SmartDashboardWidget:
                 wraplength=280,
             )
             self.download_status_label.pack(padx=20, pady=(6, 0))
+            if commit_state is not None:
+                commit_state["status_label"] = self.download_status_label
         else:
             self.download_status_label = None
 
@@ -2397,7 +2438,8 @@ class SmartDashboardWidget:
 
     # --- เมนูคลิกขวา (Context Menu) ---
     def get_autostart_path(self):
-        startup_dir = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")
+        appdata = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+        startup_dir = os.path.join(appdata, r"Microsoft\Windows\Start Menu\Programs\Startup")
         return os.path.join(startup_dir, "Sati_Material.vbs")
 
     def is_autostart_enabled(self):
@@ -2448,51 +2490,91 @@ End If
 '''
 
     def ensure_autostart(self):
-        """บังคับให้โปรแกรมเปิดอัตโนมัติเมื่อเปิดเครื่องเสมอ"""
+        """บังคับให้โปรแกรมเปิดอัตโนมัติเมื่อเปิดเครื่องเสมอ (ใช้ UTF-16 BOM เพื่อรองรับชื่อผู้ใช้ภาษาไทย)"""
         vbs_path = self.get_autostart_path()
         vbs_content = self._build_autostart_vbs()
         try:
             os.makedirs(os.path.dirname(vbs_path), exist_ok=True)
             if os.path.exists(vbs_path):
-                with open(vbs_path, "r", encoding="utf-8", errors="ignore") as f:
-                    if f.read() == vbs_content:
-                        return
-            with open(vbs_path, "w", encoding="utf-8") as f:
+                try:
+                    with open(vbs_path, "r", encoding="utf-16") as f:
+                        if f.read() == vbs_content:
+                            return
+                except UnicodeError:
+                    pass
+            with open(vbs_path, "w", encoding="utf-16") as f:
                 f.write(vbs_content)
         except Exception:
             pass
 
     @staticmethod
     def _parse_version(ver_str):
-        nums = re.findall(r"\d+", str(ver_str or ""))
+        base = str(ver_str or "").split("-", 1)[0].split("+", 1)[0]
+        nums = re.findall(r"\d+", base)
         return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+    def _get_dialog_parent(self):
+        try:
+            if self.root and self.root.winfo_exists() and self.root.state() != "withdrawn":
+                return self.root
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _urlopen_json_or_bytes(req, timeout=15):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.URLError as e:
+            if not isinstance(getattr(e, "reason", None), ssl.SSLError):
+                raise
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.read()
+        except ssl.SSLError:
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.read()
+
+    @staticmethod
+    def _cleanup_old_temp_installers():
+        import tempfile, glob
+        pattern = os.path.join(tempfile.gettempdir(), "Sati_Material_Setup_*.exe")
+        for p in glob.glob(pattern):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+    def _release_mutex(self):
+        mutex = getattr(self, "_lock_mutex", None)
+        if mutex and sys.platform == "win32":
+            self._lock_mutex = None
+            try:
+                ctypes.windll.kernel32.CloseHandle(mutex)
+            except Exception:
+                pass
 
     def check_app_update(self, manual=False):
         """ตรวจสอบและอัปเดตโปรแกรมอัตโนมัติจาก GitHub Releases"""
         if self._updating_app:
             return
+        self._cleanup_old_temp_installers()
         api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
         headers = {"User-Agent": f"SatiMaterial/{APP_VERSION}", "Accept": "application/vnd.github+json"}
         try:
             req = urllib.request.Request(api_url, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    release = json.loads(resp.read().decode("utf-8"))
-            except urllib.error.URLError as e:
-                if not isinstance(getattr(e, "reason", None), ssl.SSLError):
-                    raise
-                ctx = ssl._create_unverified_context()
-                with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
-                    release = json.loads(resp.read().decode("utf-8"))
+            release = json.loads(self._urlopen_json_or_bytes(req, timeout=12).decode("utf-8"))
         except Exception as e:
             if manual:
-                self.root.after(0, lambda err=e: messagebox.showwarning("ตรวจสอบอัปเดต", f"ไม่สามารถเชื่อมต่อ GitHub ได้:\n{err}", parent=self.root))
+                self.root.after(0, lambda err=e: messagebox.showwarning("ตรวจสอบอัปเดต", f"ไม่สามารถเชื่อมต่อ GitHub ได้:\n{err}", parent=self._get_dialog_parent()))
             return
 
         latest_tag = release.get("tag_name") or ""
         if self._parse_version(latest_tag) <= self._parse_version(APP_VERSION):
             if manual:
-                self.root.after(0, lambda: messagebox.showinfo("ตรวจสอบอัปเดต", f"คุณใช้งานเวอร์ชันล่าสุดแล้ว (v{APP_VERSION})", parent=self.root))
+                self.root.after(0, lambda: messagebox.showinfo("ตรวจสอบอัปเดต", f"คุณใช้งานเวอร์ชันล่าสุดแล้ว (v{APP_VERSION})", parent=self._get_dialog_parent()))
             return
 
         assets = release.get("assets") or []
@@ -2510,37 +2592,30 @@ End If
 
         if not installer_asset or not installer_asset.get("browser_download_url"):
             if manual:
-                self.root.after(0, lambda t=latest_tag: messagebox.showinfo("พบเวอร์ชันใหม่", f"พบเวอร์ชันใหม่ {t} แต่ยังไม่พบไฟล์ติดตั้ง (.exe)", parent=self.root))
+                self.root.after(0, lambda t=latest_tag: messagebox.showinfo("พบเวอร์ชันใหม่", f"พบเวอร์ชันใหม่ {t} แต่ยังไม่พบไฟล์ติดตั้ง (.exe)", parent=self._get_dialog_parent()))
             return
 
         if not getattr(sys, "frozen", False):
             if manual:
-                self.root.after(0, lambda t=latest_tag: messagebox.showinfo("พบเวอร์ชันใหม่", f"พบเวอร์ชันใหม่ {t} (โหมดรันจากซอร์สโค้ด จะไม่อัปเดตทับอัตโนมัติ)", parent=self.root))
+                self.root.after(0, lambda t=latest_tag: messagebox.showinfo("พบเวอร์ชันใหม่", f"พบเวอร์ชันใหม่ {t} (โหมดรันจากซอร์สโค้ด จะไม่อัปเดตทับอัตโนมัติ)", parent=self._get_dialog_parent()))
             return
 
         self._updating_app = True
         try:
             dl_url = installer_asset["browser_download_url"]
             dl_req = urllib.request.Request(dl_url, headers={"User-Agent": f"SatiMaterial/{APP_VERSION}"})
-            try:
-                with urllib.request.urlopen(dl_req, timeout=120) as resp:
-                    exe_data = resp.read()
-            except urllib.error.URLError as e:
-                if not isinstance(getattr(e, "reason", None), ssl.SSLError):
-                    raise
-                ctx = ssl._create_unverified_context()
-                with urllib.request.urlopen(dl_req, timeout=120, context=ctx) as resp:
-                    exe_data = resp.read()
+            exe_data = self._urlopen_json_or_bytes(dl_req, timeout=120)
 
             if not exe_data or not exe_data.startswith(b"MZ"):
                 raise ValueError("Downloaded installer is not a valid Windows executable")
 
             import tempfile
             safe_tag = re.sub(r"[^0-9A-Za-z._-]+", "_", latest_tag)
-            installer_path = os.path.join(tempfile.gettempdir(), f"Sati_Material_Setup_{safe_tag}.exe")
+            installer_path = os.path.join(tempfile.gettempdir(), f"Sati_Material_Setup_{safe_tag}_{int(time.time())}.exe")
             with open(installer_path, "wb") as f:
                 f.write(exe_data)
 
+            self._release_mutex()
             subprocess.Popen(
                 [
                     installer_path,
@@ -2556,7 +2631,7 @@ End If
         except Exception as e:
             self._updating_app = False
             if manual:
-                self.root.after(0, lambda err=e: messagebox.showerror("อัปเดตล้มเหลว", f"ไม่สามารถอัปเดตโปรแกรมได้:\n{err}", parent=self.root))
+                self.root.after(0, lambda err=e: messagebox.showerror("อัปเดตล้มเหลว", f"ไม่สามารถอัปเดตโปรแกรมได้:\n{err}", parent=self._get_dialog_parent()))
 
     def toggle_autostart(self, icon=None, item=None):
         self.ensure_autostart()
@@ -2608,30 +2683,35 @@ End If
         self.root.after(0, lambda: (self.root.deiconify(), self.root.lift(), self.root.focus_force())) 
     
     def quit_program(self, icon=None, item=None):
-        self.cancel_timers()
-        try:
-            if icon:
-                icon.stop()
-        except Exception:
-            pass
+        if self._closing:
+            return
+        self._closing = True
+        self._release_mutex()
 
-        with self.data_lock:
-            dl_threads = list(self.active_download_threads)
-        for t in dl_threads:
+        def _cleanup_and_exit():
+            self.cancel_timers()
             try:
-                t.join(timeout=2.0)
+                if icon:
+                    icon.stop()
             except Exception:
                 pass
 
-        with self.drivers_lock:
-            for d in list(self.active_drivers):
+            with self.data_lock:
+                dl_threads = list(self.active_download_threads)
+            for t in dl_threads:
                 try:
-                    d.quit()
+                    t.join(timeout=2.0)
                 except Exception:
                     pass
-            self.active_drivers.clear()
 
-        def _finish_exit():
+            with self.drivers_lock:
+                for d in list(self.active_drivers):
+                    try:
+                        d.quit()
+                    except Exception:
+                        pass
+                self.active_drivers.clear()
+
             try:
                 self.root.destroy()
             except Exception:
@@ -2639,11 +2719,12 @@ End If
             os._exit(0)
 
         if threading.current_thread() is threading.main_thread():
-            _finish_exit()
+            _cleanup_and_exit()
         else:
             try:
-                self.root.after(0, _finish_exit)
+                self.root.after(0, _cleanup_and_exit)
             except Exception:
+                self._release_mutex()
                 os._exit(0)
 
     def create_icon_image(self):
@@ -2666,12 +2747,12 @@ End If
     def setup_tray(self):
         menu = pystray.Menu(
             item('แสดงหน้าต่าง', self.show_window, default=True),
-            item('เลือกจังหวัด', self.open_province_dialog),
-            item('พิมพ์ PDF น้ำมัน ปตท.', self.open_pttor_printable_pdf),
+            item('เลือกจังหวัด', lambda icon, item: self.root.after(0, self.open_province_dialog)),
+            item('พิมพ์ PDF น้ำมัน ปตท.', lambda icon, item: self.root.after(0, self.open_pttor_printable_pdf)),
             item('รีเฟรชข้อมูล', lambda icon, item: self.root.after(0, self.refresh_all_data)),
             item(f'ตรวจสอบอัปเดต (v{APP_VERSION})', lambda icon, item: threading.Thread(target=self.check_app_update, args=(True,), daemon=True).start()),
             item('✓ เริ่มอัตโนมัติเมื่อเปิดเครื่อง (บังคับ)', lambda icon, item: None, enabled=False),
-            item('ปิดโปรแกรมถาวร', self.quit_program)
+            item('ปิดโปรแกรมถาวร', lambda icon, item: self.quit_program(icon, item))
         )
         self.tray_icon = pystray.Icon("SmartWidget", self.create_icon_image(), "ราคากลางวัสดุ", menu)
         self.tray_icon.run()
@@ -2694,16 +2775,20 @@ def setup_single_instance():
     try:
         mutex_name = "Global\\Sati_Material_Widget_Mutex_v2"
         kernel32 = ctypes.windll.kernel32
-        mutex = kernel32.CreateMutexW(None, False, mutex_name)
-        last_error = kernel32.GetLastError()
-        
-        # 183 = ERROR_ALREADY_EXISTS (มีโปรแกรมกำลังเปิดทำงานอยู่แล้ว)
-        if last_error == 183:
-            if mutex:
-                kernel32.CloseHandle(mutex)
-            sys.exit(0)
-            
-        return mutex
+        max_attempts = 12 if "--relaunch" in sys.argv else 1
+        for attempt in range(max_attempts):
+            mutex = kernel32.CreateMutexW(None, False, mutex_name)
+            last_error = kernel32.GetLastError()
+            # 183 = ERROR_ALREADY_EXISTS (มีโปรแกรมกำลังเปิดทำงานอยู่แล้ว)
+            if last_error == 183:
+                if mutex:
+                    kernel32.CloseHandle(mutex)
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.5)
+                    continue
+                sys.exit(0)
+            return mutex
+        return None
     except Exception:
         return None
 
@@ -2716,4 +2801,5 @@ if __name__ == "__main__":
     lock_mutex = setup_single_instance()
     root = tk.Tk()
     app = SmartDashboardWidget(root)
+    app._lock_mutex = lock_mutex
     root.mainloop()

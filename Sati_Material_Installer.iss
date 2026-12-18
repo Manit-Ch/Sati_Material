@@ -1,5 +1,5 @@
 #define MyAppName "Sati Material"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppPublisher "Manit-Ch"
 #define MyAppURL "https://github.com/Manit-Ch/Sati_Material"
 #define MyAppExeName "Sati_Material_v2.exe"
@@ -34,12 +34,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "dist\Sati_Material_v2\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\price.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\price.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
 Name: "{group}\ถอนการติดตั้ง {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "เปิดโปรแกรม {#MyAppName} ทันที"; Flags: nowait
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--relaunch"; WorkingDir: "{app}"; Description: "เปิดโปรแกรม {#MyAppName} ทันที"; Flags: nowait
 
 [UninstallDelete]
 Type: files; Name: "{userstartup}\Sati_Material.vbs"
