@@ -1,0 +1,1 @@
+pyinstaller --noconsole --onedir --collect-all selenium --icon=price.ico Sati_Material_v2.py
